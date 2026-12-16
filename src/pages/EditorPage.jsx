@@ -1,6 +1,7 @@
-
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { PDFDocument, StandardFonts, rgb, degrees } from 'pdf-lib'
+import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist'
+import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import {
   Upload,
   Download,
@@ -16,8 +17,13 @@ import {
   ImagePlus,
   Trash2,
   Loader2,
+  Undo2,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react'
 import { Link } from 'react-router-dom'
+
+GlobalWorkerOptions.workerSrc = workerUrl
 
 const editorTools = [
   { id: 'text', name: 'Add Text', icon: Type },
@@ -40,11 +46,12 @@ function getColor(hex) {
 export default function EditorPage() {
   const [file, setFile] = useState(null)
   const [pdfBytes, setPdfBytes] = useState(null)
-  const [pdfUrl, setPdfUrl] = useState(null)
+  const [history, setHistory] = useState([])
   const [pageCount, setPageCount] = useState(0)
   const [currentPage, setCurrentPage] = useState(1)
 
   const [loading, setLoading] = useState(false)
+  const [rendering, setRendering] = useState(false)
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
   const [zoom, setZoom] = useState(100)
@@ -53,26 +60,169 @@ export default function EditorPage() {
   const [textValue, setTextValue] = useState('Your text here')
   const [fontSize, setFontSize] = useState(18)
   const [selectedColor, setSelectedColor] = useState('#7041d8')
-
+  const [strokeWidth, setStrokeWidth] = useState(3)
+  const [highlightColor, setHighlightColor] = useState('#ffe633')
+  const [imageWidth, setImageWidth] = useState(180)
   const [imageFile, setImageFile] = useState(null)
 
-  useEffect(() => {
-    return () => {
-      if (pdfUrl) URL.revokeObjectURL(pdfUrl)
-    }
-  }, [pdfUrl])
+  const pdfCanvasRef = useRef(null)
+  const overlayCanvasRef = useRef(null)
+  const viewportRef = useRef(null)
+  const pdfDocProxyRef = useRef(null)
+  const renderTaskRef = useRef(null)
+  const interactionRef = useRef({
+    active: false,
+    startX: 0,
+    startY: 0,
+    points: [],
+  })
 
-  async function updatePreview(document, originalFile) {
+  const clearOverlay = useCallback(() => {
+    const overlay = overlayCanvasRef.current
+    if (!overlay) return
+    const ctx = overlay.getContext('2d')
+    ctx.clearRect(0, 0, overlay.width, overlay.height)
+  }, [])
+
+  // Load pdfjs document proxy whenever pdfBytes changes
+  useEffect(() => {
+    let cancelled = false
+
+    async function loadProxy() {
+      if (pdfDocProxyRef.current) {
+        try {
+          await pdfDocProxyRef.current.destroy()
+        } catch {
+          // ignore destroy errors
+        }
+        pdfDocProxyRef.current = null
+      }
+
+      if (!pdfBytes) return
+
+      try {
+        const loadingTask = getDocument({ data: pdfBytes.slice() })
+        const proxy = await loadingTask.promise
+        if (cancelled) {
+          await proxy.destroy()
+          return
+        }
+        pdfDocProxyRef.current = proxy
+        setPageCount(proxy.numPages)
+      } catch {
+        if (!cancelled) {
+          setError('Unable to render this PDF preview.')
+        }
+      }
+    }
+
+    loadProxy()
+
+    return () => {
+      cancelled = true
+    }
+  }, [pdfBytes])
+
+  // Render active page onto canvas whenever pdfBytes, currentPage, or zoom changes
+  useEffect(() => {
+    let cancelled = false
+
+    async function renderCurrentPage() {
+      if (!pdfBytes || !pdfCanvasRef.current || !overlayCanvasRef.current) return
+
+      setRendering(true)
+      try {
+        // Wait briefly for proxy or load directly from a copy if needed
+        let proxy = pdfDocProxyRef.current
+        if (!proxy) {
+          proxy = await getDocument({ data: pdfBytes.slice() }).promise
+          if (cancelled) {
+            await proxy.destroy()
+            return
+          }
+          pdfDocProxyRef.current = proxy
+        }
+
+        const safePage = Math.min(Math.max(1, currentPage), proxy.numPages)
+        const page = await proxy.getPage(safePage)
+        if (cancelled) return
+
+        const scale = (zoom / 100) * 1.25
+        const viewport = page.getViewport({ scale })
+        viewportRef.current = viewport
+
+        const dpr = window.devicePixelRatio || 1
+        const pdfCanvas = pdfCanvasRef.current
+        const overlayCanvas = overlayCanvasRef.current
+        if (!pdfCanvas || !overlayCanvas) return
+
+        pdfCanvas.width = Math.floor(viewport.width * dpr)
+        pdfCanvas.height = Math.floor(viewport.height * dpr)
+        pdfCanvas.style.width = `${viewport.width}px`
+        pdfCanvas.style.height = `${viewport.height}px`
+
+        overlayCanvas.width = Math.floor(viewport.width * dpr)
+        overlayCanvas.height = Math.floor(viewport.height * dpr)
+        overlayCanvas.style.width = `${viewport.width}px`
+        overlayCanvas.style.height = `${viewport.height}px`
+
+        const overlayCtx = overlayCanvas.getContext('2d')
+        overlayCtx.setTransform(dpr, 0, 0, dpr, 0, 0)
+        overlayCtx.clearRect(0, 0, viewport.width, viewport.height)
+
+        if (renderTaskRef.current) {
+          try {
+            renderTaskRef.current.cancel()
+          } catch {
+            // ignore cancel error
+          }
+        }
+
+        const ctx = pdfCanvas.getContext('2d')
+        ctx.setTransform(1, 0, 0, 1, 0, 0)
+        const renderTask = page.render({
+          canvasContext: ctx,
+          viewport,
+          transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
+        })
+        renderTaskRef.current = renderTask
+        await renderTask.promise
+      } catch (err) {
+        if (!cancelled && err?.name !== 'RenderingCancelledException') {
+          setError('Unable to render this PDF page.')
+        }
+      } finally {
+        if (!cancelled) {
+          setRendering(false)
+        }
+      }
+    }
+
+    renderCurrentPage()
+
+    return () => {
+      cancelled = true
+      if (renderTaskRef.current) {
+        try {
+          renderTaskRef.current.cancel()
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, [pdfBytes, currentPage, zoom, pageCount])
+
+  async function commitDocument(document, originalFile) {
     const savedBytes = await document.save()
     const newBytes = new Uint8Array(savedBytes)
-    const blob = new Blob([newBytes], { type: 'application/pdf' })
-    const newUrl = URL.createObjectURL(blob)
+
+    if (pdfBytes) {
+      setHistory((prev) => [...prev.slice(-24), pdfBytes])
+    }
 
     setPdfBytes(newBytes)
-    setPdfUrl(newUrl)
     setPageCount(document.getPageCount())
     setFile(originalFile)
-
     return newBytes
   }
 
@@ -98,14 +248,11 @@ export default function EditorPage() {
     try {
       const buffer = await selectedFile.arrayBuffer()
       const document = await PDFDocument.load(buffer)
-
       const newBytes = new Uint8Array(buffer)
-      const blob = new Blob([newBytes], { type: 'application/pdf' })
-      const newUrl = URL.createObjectURL(blob)
 
       setFile(selectedFile)
       setPdfBytes(newBytes)
-      setPdfUrl(newUrl)
+      setHistory([])
       setPageCount(document.getPageCount())
       setCurrentPage(1)
       setZoom(100)
@@ -121,26 +268,51 @@ export default function EditorPage() {
   function removePDF() {
     setFile(null)
     setPdfBytes(null)
-    setPdfUrl(null)
+    setHistory([])
     setPageCount(0)
     setCurrentPage(1)
     setError('')
     setSuccess('')
     setZoom(100)
+    viewportRef.current = null
+  }
+
+  function handleUndo() {
+    if (history.length === 0 || loading) return
+    const previousBytes = history[history.length - 1]
+    setHistory((prev) => prev.slice(0, -1))
+    setPdfBytes(previousBytes)
+    setError('')
+    setSuccess('Last edit undone.')
   }
 
   function downloadPDF() {
-    if (!pdfUrl || !file) return
+    if (!pdfBytes || !file) return
 
+    const blob = new Blob([pdfBytes], { type: 'application/pdf' })
+    const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
-    link.href = pdfUrl
+    link.href = url
     link.download = `edited-${file.name}`
     link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
-  async function runPDFAction(action) {
-    if (!pdfBytes || !file) {
-      setError('Please upload a PDF first.')
+  function getCanvasCoords(event) {
+    const canvas = overlayCanvasRef.current
+    const viewport = viewportRef.current
+    if (!canvas || !viewport) return null
+    const rect = canvas.getBoundingClientRect()
+    return {
+      x: ((event.clientX - rect.left) / rect.width) * viewport.width,
+      y: ((event.clientY - rect.top) / rect.height) * viewport.height,
+    }
+  }
+
+  async function addTextAtCoords(cssX, cssY) {
+    if (!pdfBytes || !file) return
+    if (!textValue.trim()) {
+      setError('Please enter some text first.')
       return
     }
 
@@ -150,95 +322,124 @@ export default function EditorPage() {
 
     try {
       const document = await PDFDocument.load(pdfBytes)
-      const pages = document.getPages()
-      const pageIndex = currentPage - 1
-      const page = pages[pageIndex]
+      const page = document.getPages()[currentPage - 1]
+      if (!page) throw new Error('Selected page was not found.')
 
-      if (!page) {
-        throw new Error('Selected page was not found.')
+      const font = await document.embedFont(StandardFonts.Helvetica)
+      const size = Number(fontSize) || 18
+      const viewport = viewportRef.current
+
+      let x = 50
+      let y = page.getSize().height - 100
+
+      if (viewport && cssX !== undefined && cssY !== undefined) {
+        const [pdfX, pdfY] = viewport.convertToPdfPoint(cssX, cssY)
+        x = pdfX
+        y = pdfY - size * 0.35
       }
 
-      const { width, height } = page.getSize()
+      page.drawText(textValue, {
+        x,
+        y,
+        size,
+        font,
+        color: getColor(selectedColor),
+      })
 
-      if (action === 'text') {
-        if (!textValue.trim()) {
-          throw new Error('Please enter some text first.')
-        }
-
-        const font = await document.embedFont(StandardFonts.Helvetica)
-
-        page.drawText(textValue, {
-          x: 50,
-          y: height - 100,
-          size: Number(fontSize),
-          font,
-          color: getColor(selectedColor),
-        })
-
-        await updatePreview(document, file)
-        setSuccess('Text added to the selected page.')
-      }
-
-      else if (action === 'highlight') {
-        page.drawRectangle({
-          x: 50,
-          y: height - 130,
-          width: Math.min(250, width - 100),
-          height: 28,
-          color: rgb(1, 0.9, 0.2),
-          opacity: 0.4,
-          borderWidth: 0,
-        })
-
-        await updatePreview(document, file)
-        setSuccess('Highlight added to the selected page.')
-      }
-
-      else if (action === 'draw') {
-        page.drawLine({
-          start: { x: 50, y: height - 160 },
-          end: { x: Math.min(300, width - 30), y: height - 160 },
-          thickness: 3,
-          color: getColor(selectedColor),
-        })
-
-        await updatePreview(document, file)
-        setSuccess('Drawing added to the selected page.')
-      }
-
-      else if (action === 'rotate') {
-        const currentRotation = page.getRotation().angle
-
-        page.setRotation(
-          degrees((currentRotation + 90) % 360)
-        )
-
-        await updatePreview(document, file)
-        setSuccess('Selected page rotated by 90 degrees.')
-      }
-
-      else if (action === 'delete') {
-        if (pages.length <= 1) {
-          throw new Error('A PDF must contain at least one page.')
-        }
-
-        document.removePage(pageIndex)
-
-        const newCount = document.getPageCount()
-        setCurrentPage(Math.min(currentPage, newCount))
-
-        await updatePreview(document, file)
-        setSuccess('Selected page deleted successfully.')
-      }
-
+      await commitDocument(document, file)
+      setSuccess('Text added to the selected page.')
     } catch (err) {
-      setError(err.message || 'Something went wrong while editing the PDF.')
+      setError(err.message || 'Unable to add text.')
     } finally {
       setLoading(false)
     }
   }
 
-  async function handleAddImage() {
+  async function addHighlightRect(x1, y1, x2, y2) {
+    if (!pdfBytes || !file) return
+
+    setLoading(true)
+    setError('')
+    setSuccess('')
+
+    try {
+      const document = await PDFDocument.load(pdfBytes)
+      const page = document.getPages()[currentPage - 1]
+      if (!page) throw new Error('Selected page was not found.')
+
+      const viewport = viewportRef.current
+      let rx = 50
+      let ry = page.getSize().height - 130
+      let rw = Math.min(250, page.getSize().width - 100)
+      let rh = 28
+
+      if (viewport && x1 !== undefined) {
+        const [px1, py1] = viewport.convertToPdfPoint(x1, y1)
+        const [px2, py2] = viewport.convertToPdfPoint(x2, y2)
+        rx = Math.min(px1, px2)
+        ry = Math.min(py1, py2)
+        rw = Math.abs(px2 - px1)
+        rh = Math.abs(py2 - py1)
+      }
+
+      page.drawRectangle({
+        x: rx,
+        y: ry,
+        width: rw,
+        height: rh,
+        color: getColor(highlightColor),
+        opacity: 0.4,
+        borderWidth: 0,
+      })
+
+      await commitDocument(document, file)
+      setSuccess('Highlight added to the selected page.')
+    } catch (err) {
+      setError(err.message || 'Unable to add highlight.')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  async function addDrawStroke(points) {
+    if (!pdfBytes || !file || !points || points.length < 2) return
+
+    setLoading(true)
+    setError('')
+    setSuccess('')
+
+    try {
+      const document = await PDFDocument.load(pdfBytes)
+      const page = document.getPages()[currentPage - 1]
+      if (!page) throw new Error('Selected page was not found.')
+
+      const viewport = viewportRef.current
+      if (!viewport) throw new Error('Preview is not ready.')
+
+      const color = getColor(selectedColor)
+      const thickness = Math.max(1, Number(strokeWidth) || 3)
+
+      for (let i = 1; i < points.length; i++) {
+        const [sx, sy] = viewport.convertToPdfPoint(points[i - 1].x, points[i - 1].y)
+        const [ex, ey] = viewport.convertToPdfPoint(points[i].x, points[i].y)
+        page.drawLine({
+          start: { x: sx, y: sy },
+          end: { x: ex, y: ey },
+          thickness,
+          color,
+        })
+      }
+
+      await commitDocument(document, file)
+      setSuccess('Drawing added to the selected page.')
+    } catch (err) {
+      setError(err.message || 'Unable to save drawing.')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  async function handleAddImage(cssX, cssY) {
     if (!pdfBytes || !file) {
       setError('Please upload a PDF first.')
       return
@@ -279,22 +480,28 @@ export default function EditorPage() {
         throw new Error('Only JPG and PNG images are supported.')
       }
 
-      const { width, height } = page.getSize()
+      const { height } = page.getSize()
+      const targetWidth = Math.max(40, Math.min(500, Number(imageWidth) || 180))
+      const targetHeight = (image.height / image.width) * targetWidth
 
-      const scale = Math.min(
-        180 / image.width,
-        140 / image.height,
-        1
-      )
+      let x = 50
+      let y = height - targetHeight - 100
+
+      const viewport = viewportRef.current
+      if (viewport && cssX !== undefined && cssY !== undefined) {
+        const [pdfX, pdfY] = viewport.convertToPdfPoint(cssX, cssY)
+        x = pdfX - targetWidth / 2
+        y = pdfY - targetHeight / 2
+      }
 
       page.drawImage(image, {
-        x: 50,
-        y: height - image.height * scale - 100,
-        width: image.width * scale,
-        height: image.height * scale,
+        x,
+        y,
+        width: targetWidth,
+        height: targetHeight,
       })
 
-      await updatePreview(document, file)
+      await commitDocument(document, file)
 
       setImageFile(null)
       setSuccess('Image added to the selected page.')
@@ -303,6 +510,180 @@ export default function EditorPage() {
     } finally {
       setLoading(false)
     }
+  }
+
+  async function runPDFAction(action) {
+    if (!pdfBytes || !file) {
+      setError('Please upload a PDF first.')
+      return
+    }
+
+    if (action === 'text') return addTextAtCoords()
+    if (action === 'highlight') return addHighlightRect()
+
+    setLoading(true)
+    setError('')
+    setSuccess('')
+
+    try {
+      const document = await PDFDocument.load(pdfBytes)
+      const pages = document.getPages()
+      const pageIndex = currentPage - 1
+      const page = pages[pageIndex]
+
+      if (!page) {
+        throw new Error('Selected page was not found.')
+      }
+
+      const { width, height } = page.getSize()
+
+      if (action === 'draw') {
+        page.drawLine({
+          start: { x: 50, y: height - 160 },
+          end: { x: Math.min(300, width - 30), y: height - 160 },
+          thickness: Number(strokeWidth) || 3,
+          color: getColor(selectedColor),
+        })
+
+        await commitDocument(document, file)
+        setSuccess('Line added to the selected page.')
+      } else if (action === 'rotate') {
+        const currentRotation = page.getRotation().angle
+        page.setRotation(degrees((currentRotation + 90) % 360))
+        await commitDocument(document, file)
+        setSuccess('Selected page rotated by 90 degrees.')
+      } else if (action === 'delete') {
+        if (pages.length <= 1) {
+          throw new Error('A PDF must contain at least one page.')
+        }
+
+        document.removePage(pageIndex)
+        const newCount = document.getPageCount()
+        setCurrentPage(Math.min(currentPage, newCount))
+
+        await commitDocument(document, file)
+        setSuccess('Selected page deleted successfully.')
+      }
+    } catch (err) {
+      setError(err.message || 'Something went wrong while editing the PDF.')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  function handleCanvasPointerDown(event) {
+    if (!file || loading || !viewportRef.current) return
+    if (activeTool === 'rotate' || activeTool === 'delete') return
+
+    const coords = getCanvasCoords(event)
+    if (!coords) return
+
+    if (activeTool === 'text') {
+      addTextAtCoords(coords.x, coords.y)
+      return
+    }
+
+    if (activeTool === 'image') {
+      if (!imageFile) {
+        setError('Please choose a JPG or PNG image in Tool Settings first.')
+        return
+      }
+      handleAddImage(coords.x, coords.y)
+      return
+    }
+
+    event.currentTarget.setPointerCapture?.(event.pointerId)
+    interactionRef.current = {
+      active: true,
+      startX: coords.x,
+      startY: coords.y,
+      points: [coords],
+    }
+  }
+
+  function handleCanvasPointerMove(event) {
+    const state = interactionRef.current
+    if (!state.active || !viewportRef.current) return
+
+    const coords = getCanvasCoords(event)
+    if (!coords) return
+
+    const overlay = overlayCanvasRef.current
+    const ctx = overlay?.getContext('2d')
+    if (!overlay || !ctx) return
+
+    const { width, height } = viewportRef.current
+
+    if (activeTool === 'highlight') {
+      ctx.clearRect(0, 0, width, height)
+      const rx = Math.min(state.startX, coords.x)
+      const ry = Math.min(state.startY, coords.y)
+      const rw = Math.abs(coords.x - state.startX)
+      const rh = Math.abs(coords.y - state.startY)
+
+      ctx.fillStyle = `${highlightColor}66`
+      ctx.fillRect(rx, ry, rw, rh)
+      ctx.strokeStyle = '#d97706'
+      ctx.lineWidth = 1.5
+      ctx.setLineDash([4, 3])
+      ctx.strokeRect(rx, ry, rw, rh)
+      ctx.setLineDash([])
+    } else if (activeTool === 'draw') {
+      const prev = state.points[state.points.length - 1]
+      state.points.push(coords)
+
+      ctx.strokeStyle = selectedColor
+      ctx.lineWidth = (Number(strokeWidth) || 3) * (zoom / 100) * 1.25
+      ctx.lineCap = 'round'
+      ctx.lineJoin = 'round'
+      ctx.beginPath()
+      ctx.moveTo(prev.x, prev.y)
+      ctx.lineTo(coords.x, coords.y)
+      ctx.stroke()
+    }
+  }
+
+  function handleCanvasPointerUp(event) {
+    const state = interactionRef.current
+    if (!state.active) return
+
+    const coords = getCanvasCoords(event)
+    interactionRef.current = { active: false, startX: 0, startY: 0, points: [] }
+    clearOverlay()
+
+    if (!coords) return
+
+    if (activeTool === 'highlight') {
+      const rw = Math.abs(coords.x - state.startX)
+      const rh = Math.abs(coords.y - state.startY)
+      if (rw >= 5 && rh >= 5) {
+        addHighlightRect(state.startX, state.startY, coords.x, coords.y)
+      }
+    } else if (activeTool === 'draw') {
+      const points = [...state.points, coords]
+      if (points.length >= 2) {
+        addDrawStroke(points)
+      }
+    }
+  }
+
+  function getCanvasCursor() {
+    if (!file) return 'default'
+    if (activeTool === 'text') return 'text'
+    if (activeTool === 'highlight' || activeTool === 'draw' || activeTool === 'image') {
+      return 'crosshair'
+    }
+    return 'default'
+  }
+
+  function getToolHint() {
+    if (activeTool === 'text') return 'Click anywhere on the page to place text'
+    if (activeTool === 'highlight') return 'Click and drag across any area to highlight'
+    if (activeTool === 'draw') return 'Click and drag directly on the page to draw'
+    if (activeTool === 'image') return 'Select an image, then click on the page to place it'
+    if (activeTool === 'rotate') return 'Use Tool Settings to rotate the current page'
+    if (activeTool === 'delete') return 'Use Tool Settings to delete the current page'
+    return ''
   }
 
   function renderToolPanel() {
@@ -317,6 +698,10 @@ export default function EditorPage() {
     if (activeTool === 'text') {
       return (
         <div className="space-y-3">
+          <p className="text-xs leading-5 text-[#7041d8]">
+            Click anywhere on the PDF page to place your text at that exact spot.
+          </p>
+
           <label className="block text-sm font-medium text-[#51465f]">
             Text to add
           </label>
@@ -357,7 +742,7 @@ export default function EditorPage() {
             disabled={loading}
             className="w-full rounded-lg bg-[#7041d8] px-4 py-3 text-sm font-semibold text-white hover:bg-[#6032c5] disabled:opacity-50"
           >
-            Add Text
+            Add at Default Position
           </button>
         </div>
       )
@@ -366,16 +751,27 @@ export default function EditorPage() {
     if (activeTool === 'highlight') {
       return (
         <div className="space-y-3">
-          <p className="text-sm leading-6 text-[#81788e]">
-            Add a yellow highlight rectangle to the selected PDF page.
+          <p className="text-xs leading-5 text-[#7041d8]">
+            Drag across the PDF page to highlight any text or area.
           </p>
+
+          <label className="block text-sm font-medium text-[#51465f]">
+            Highlight colour
+          </label>
+
+          <input
+            type="color"
+            value={highlightColor}
+            onChange={(e) => setHighlightColor(e.target.value)}
+            className="h-10 w-full cursor-pointer rounded-lg border border-[#eeeaf4] p-1"
+          />
 
           <button
             onClick={() => runPDFAction('highlight')}
             disabled={loading}
             className="w-full rounded-lg bg-[#7041d8] px-4 py-3 text-sm font-semibold text-white hover:bg-[#6032c5] disabled:opacity-50"
           >
-            Add Highlight
+            Quick Highlight
           </button>
         </div>
       )
@@ -384,12 +780,12 @@ export default function EditorPage() {
     if (activeTool === 'draw') {
       return (
         <div className="space-y-3">
-          <p className="text-sm leading-6 text-[#81788e]">
-            Add a straight line to the selected PDF page.
+          <p className="text-xs leading-5 text-[#7041d8]">
+            Click and drag directly on the PDF page to draw freehand.
           </p>
 
           <label className="block text-sm font-medium text-[#51465f]">
-            Line colour
+            Stroke colour
           </label>
 
           <input
@@ -399,12 +795,25 @@ export default function EditorPage() {
             className="h-10 w-full cursor-pointer rounded-lg border border-[#eeeaf4] p-1"
           />
 
+          <label className="block text-sm font-medium text-[#51465f]">
+            Stroke width ({strokeWidth}px)
+          </label>
+
+          <input
+            type="range"
+            min="1"
+            max="12"
+            value={strokeWidth}
+            onChange={(e) => setStrokeWidth(Number(e.target.value))}
+            className="w-full accent-[#7041d8]"
+          />
+
           <button
             onClick={() => runPDFAction('draw')}
             disabled={loading}
             className="w-full rounded-lg bg-[#7041d8] px-4 py-3 text-sm font-semibold text-white hover:bg-[#6032c5] disabled:opacity-50"
           >
-            Add Line
+            Add Straight Line
           </button>
         </div>
       )
@@ -413,8 +822,8 @@ export default function EditorPage() {
     if (activeTool === 'image') {
       return (
         <div className="space-y-3">
-          <p className="text-sm text-[#81788e]">
-            Select a JPG or PNG image to add to the PDF.
+          <p className="text-xs leading-5 text-[#7041d8]">
+            Select a JPG or PNG image, then click on the PDF page to place it.
           </p>
 
           <input
@@ -430,12 +839,25 @@ export default function EditorPage() {
             </p>
           )}
 
+          <label className="block text-sm font-medium text-[#51465f]">
+            Image width ({imageWidth}px)
+          </label>
+
+          <input
+            type="range"
+            min="60"
+            max="420"
+            value={imageWidth}
+            onChange={(e) => setImageWidth(Number(e.target.value))}
+            className="w-full accent-[#7041d8]"
+          />
+
           <button
-            onClick={handleAddImage}
+            onClick={() => handleAddImage()}
             disabled={loading || !imageFile}
             className="w-full rounded-lg bg-[#7041d8] px-4 py-3 text-sm font-semibold text-white hover:bg-[#6032c5] disabled:opacity-50"
           >
-            Add Image
+            Place at Default Position
           </button>
         </div>
       )
@@ -512,19 +934,31 @@ export default function EditorPage() {
         </div>
 
         <div className="flex items-center gap-3">
-          {loading && (
+          {(loading || rendering) && (
             <Loader2 size={19} className="animate-spin text-[#7041d8]" />
           )}
 
           {file && (
-            <button
-              onClick={downloadPDF}
-              disabled={loading}
-              className="flex items-center gap-2 rounded-lg bg-[#7041d8] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#6032c5] disabled:opacity-50"
-            >
-              <Download size={17} />
-              <span className="hidden sm:inline">Download PDF</span>
-            </button>
+            <>
+              <button
+                onClick={handleUndo}
+                disabled={loading || history.length === 0}
+                className="flex items-center gap-2 rounded-lg border border-[#eeeaf4] px-3 py-2.5 text-sm font-semibold text-[#51465f] hover:bg-[#f7f4fc] disabled:opacity-40"
+                title="Undo last edit"
+              >
+                <Undo2 size={16} />
+                <span className="hidden sm:inline">Undo</span>
+              </button>
+
+              <button
+                onClick={downloadPDF}
+                disabled={loading}
+                className="flex items-center gap-2 rounded-lg bg-[#7041d8] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#6032c5] disabled:opacity-50"
+              >
+                <Download size={17} />
+                <span className="hidden sm:inline">Download PDF</span>
+              </button>
+            </>
           )}
         </div>
       </header>
@@ -712,9 +1146,21 @@ export default function EditorPage() {
             ) : (
               <div className="flex w-full flex-col items-center">
                 <div className="mb-4 flex w-full flex-wrap items-center justify-between gap-3 rounded-lg bg-white px-4 py-3 text-sm text-[#70677c]">
-                  <span>PDF Preview</span>
+                  <div>
+                    <span className="font-medium text-[#30253e]">PDF Preview</span>
+                    <span className="ml-3 text-xs text-[#7041d8]">{getToolHint()}</span>
+                  </div>
 
                   <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                      disabled={currentPage <= 1}
+                      className="rounded-md border border-[#eeeaf4] p-1 text-[#70677c] hover:bg-[#f7f4fc] disabled:opacity-40"
+                      title="Previous page"
+                    >
+                      <ChevronLeft size={16} />
+                    </button>
+
                     <label htmlFor="pageSelect">Page:</label>
 
                     <select
@@ -731,21 +1177,31 @@ export default function EditorPage() {
                     </select>
 
                     <span>of {pageCount}</span>
+
+                    <button
+                      onClick={() => setCurrentPage((p) => Math.min(pageCount, p + 1))}
+                      disabled={currentPage >= pageCount}
+                      className="rounded-md border border-[#eeeaf4] p-1 text-[#70677c] hover:bg-[#f7f4fc] disabled:opacity-40"
+                      title="Next page"
+                    >
+                      <ChevronRight size={16} />
+                    </button>
                   </div>
                 </div>
 
-                <div className="w-full overflow-auto rounded-lg bg-[#dcd8e5] p-4">
-                  <iframe
-                    key={pdfUrl}
-                    src={`${pdfUrl}#toolbar=0&navpanes=0&page=${currentPage}`}
-                    title="PDF Preview"
-                    className="mx-auto block h-[650px] bg-white shadow-lg"
-                    style={{
-                      width: `${zoom}%`,
-                      minWidth: '300px',
-                      maxWidth: '100%',
-                    }}
-                  />
+                <div className="flex w-full justify-center overflow-auto rounded-lg bg-[#dcd8e5] p-4">
+                  <div className="relative inline-block bg-white shadow-lg">
+                    <canvas ref={pdfCanvasRef} className="block" />
+                    <canvas
+                      ref={overlayCanvasRef}
+                      onPointerDown={handleCanvasPointerDown}
+                      onPointerMove={handleCanvasPointerMove}
+                      onPointerUp={handleCanvasPointerUp}
+                      onPointerCancel={handleCanvasPointerUp}
+                      className="absolute inset-0 touch-none"
+                      style={{ cursor: getCanvasCursor() }}
+                    />
+                  </div>
                 </div>
               </div>
             )}
@@ -753,7 +1209,7 @@ export default function EditorPage() {
         </div>
 
         <p className="mt-5 text-center text-xs text-[#9a91a6]">
-          PDF editing is processed locally in your browser. Your file is not uploaded to a backend server.
+          Click or drag directly on the PDF preview to place text, highlight, draw, or add images.
         </p>
       </main>
     </div>
